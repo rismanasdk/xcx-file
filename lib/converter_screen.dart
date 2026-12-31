@@ -61,6 +61,13 @@ class _ConverterScreenState extends State<ConverterScreen> {
     'tgz',
   ];
 
+  static const List<(String group, IconData icon, List<String> formats)>
+  _supportedFormatGroups = [
+    ('Gambar', Icons.image_outlined, ['PNG', 'JPG', 'WebP']),
+    ('Data', Icons.table_chart_outlined, ['CSV', 'JSON']),
+    ('Arsip', Icons.folder_zip_outlined, ['ZIP', 'TAR.GZ', 'TGZ']),
+  ];
+
   final List<_BatchItem> _items = [];
   int _nextItemId = 0;
 
@@ -80,6 +87,42 @@ class _ConverterScreenState extends State<ConverterScreen> {
       }
     }
     super.dispose();
+  }
+
+  List<_BatchItem> get _readableItems =>
+      _items.where((item) => item.targets.isNotEmpty).toList();
+
+  /// Returns the shared target format list when there are at least 2 readable
+  /// files and all of them support the exact same set of output formats.
+  List<String>? get _commonBatchTargets {
+    final readable = _readableItems;
+    if (readable.length < 2) return null;
+
+    final reference = readable.first.targets;
+    final referenceKey = _targetsSignature(reference);
+
+    for (final item in readable.skip(1)) {
+      if (_targetsSignature(item.targets) != referenceKey) {
+        return null;
+      }
+    }
+    return reference;
+  }
+
+  String? get _commonSelectedTarget {
+    final readable = _readableItems;
+    if (readable.isEmpty) return null;
+    final first = readable.first.selectedTarget;
+    if (first == null) return null;
+    for (final item in readable.skip(1)) {
+      if (item.selectedTarget != first) return null;
+    }
+    return first;
+  }
+
+  String _targetsSignature(List<String> targets) {
+    final normalized = targets.map((t) => t.toLowerCase()).toList()..sort();
+    return normalized.join('|');
   }
 
   List<_BatchItem> get _convertibleItems => _items
@@ -142,7 +185,12 @@ class _ConverterScreenState extends State<ConverterScreen> {
 
       for (final file in files) {
         final inputPath = file.path;
-        final fileSize = file.lengthSync() ?? await file.length();
+        int? fileSize;
+        try {
+          fileSize = file.lengthSync() ?? await file.length();
+        } catch (_) {
+          fileSize = null;
+        }
 
         if (inputPath == null || inputPath.isEmpty) {
           newItems.add(
@@ -153,7 +201,8 @@ class _ConverterScreenState extends State<ConverterScreen> {
               fileSize: fileSize,
               targets: const [],
               status: _ConversionStatus.failed,
-              errorMessage: 'Lokasi file tidak dapat diakses.',
+              errorMessage:
+                  'Lokasi file tidak dapat diakses oleh aplikasi.',
             ),
           );
         } else {
@@ -169,7 +218,7 @@ class _ConverterScreenState extends State<ConverterScreen> {
                   targets: const [],
                   status: _ConversionStatus.failed,
                   errorMessage:
-                      'File tidak dapat dibaca atau format tidak didukung.',
+                      'File tidak dapat dibaca atau format belum didukung.',
                 ),
               );
             } else {
@@ -447,23 +496,42 @@ class _ConverterScreenState extends State<ConverterScreen> {
   void _onTargetChanged(_BatchItem item, String? value) {
     if (_isBusy || value == null || value == item.selectedTarget) return;
 
+    _resetItemForTarget(item, value);
+    setState(() {
+      _globalError = null;
+    });
+  }
+
+  void _onBulkTargetChanged(String? value) {
+    if (_isBusy || value == null) return;
+
+    final readable = _readableItems;
+    for (final item in readable) {
+      if (item.targets.contains(value) && item.selectedTarget != value) {
+        _resetItemForTarget(item, value);
+      }
+    }
+
+    setState(() {
+      _globalError = null;
+    });
+  }
+
+  void _resetItemForTarget(_BatchItem item, String target) {
     final previousOutput = item.convertedOutputPath;
     if (previousOutput != null) {
       unawaited(_deleteFileIfExists(previousOutput));
     }
 
-    setState(() {
-      item.selectedTarget = value;
-      item.status = _ConversionStatus.waiting;
-      item.errorMessage = null;
-      item.convertedOutputPath = null;
-      item.convertedFileName = null;
-      item.convertedFormat = null;
-      item.convertedFileSize = null;
-      item.savedFileName = null;
-      item.saveError = null;
-      _globalError = null;
-    });
+    item.selectedTarget = target;
+    item.status = _ConversionStatus.waiting;
+    item.errorMessage = null;
+    item.convertedOutputPath = null;
+    item.convertedFileName = null;
+    item.convertedFormat = null;
+    item.convertedFileSize = null;
+    item.savedFileName = null;
+    item.saveError = null;
   }
 
   void _removeItem(_BatchItem item) {
@@ -574,6 +642,8 @@ class _ConverterScreenState extends State<ConverterScreen> {
     final readyToConvert = _convertibleItems;
     final doneItems = _doneItems;
     final unsavedItems = _unsavedDoneItems;
+    final commonTargets = _commonBatchTargets;
+    final commonSelected = _commonSelectedTarget;
 
     final canConvert = !_isBusy && readyToConvert.isNotEmpty;
     final canSave = !_isBusy && doneItems.isNotEmpty;
@@ -587,161 +657,429 @@ class _ConverterScreenState extends State<ConverterScreen> {
 
     return Scaffold(
       appBar: AppBar(
-        title: const Text('XCX Converter'),
+        title: const Text('XCX'),
       ),
       body: SafeArea(
-        child: ListView(
-          padding: const EdgeInsets.all(20),
-          children: [
-            Text(
-              'Konversi satu atau banyak file PNG, JPG, WebP, CSV, JSON, ZIP, TAR.GZ, dan TGZ secara lokal.',
-              style: textTheme.bodyMedium?.copyWith(
-                color: colorScheme.onSurfaceVariant,
-              ),
-            ),
-            const SizedBox(height: 16),
-
-            Row(
-              children: [
-                Expanded(
-                  child: OutlinedButton.icon(
-                    onPressed: _isBusy ? null : _pickFiles,
-                    icon: const Icon(Icons.upload_file_outlined),
-                    label: Text(_items.isEmpty ? 'Pilih File' : 'Tambah File'),
-                    style: OutlinedButton.styleFrom(
-                      padding: const EdgeInsets.symmetric(vertical: 14),
-                    ),
-                  ),
-                ),
-                if (_items.isNotEmpty) ...[
-                  const SizedBox(width: 12),
-                  TextButton.icon(
-                    onPressed: _isBusy ? null : _clearAllItems,
-                    icon: const Icon(Icons.delete_outline),
-                    label: const Text('Hapus'),
-                  ),
-                ],
-              ],
-            ),
-
-            if (_progressTitle != null) ...[
-              const SizedBox(height: 16),
-              _ProgressCard(
-                title: _progressTitle!,
-                completed: _progressCompleted,
-                total: _progressTotal,
-                summary: _progressSummary,
+        child: _items.isEmpty
+            ? _EmptyStateView(
                 isBusy: _isBusy,
-              ),
-            ],
-
-            if (_globalError != null) ...[
-              const SizedBox(height: 16),
-              _StatusBanner(
-                icon: Icons.error_outline,
-                title: 'Terjadi kesalahan',
-                message: _globalError!,
-                backgroundColor: colorScheme.errorContainer,
-                foregroundColor: colorScheme.onErrorContainer,
-              ),
-            ],
-
-            const SizedBox(height: 16),
-
-            if (_items.isEmpty)
-              Padding(
-                padding: const EdgeInsets.symmetric(vertical: 40),
-                child: Column(
-                  children: [
-                    Icon(
-                      Icons.collections_outlined,
-                      size: 48,
-                      color: colorScheme.outline,
-                    ),
-                    const SizedBox(height: 12),
-                    Text(
-                      'Belum ada file dipilih.',
-                      style: textTheme.titleSmall?.copyWith(
-                        color: colorScheme.onSurfaceVariant,
-                      ),
-                    ),
-                    const SizedBox(height: 4),
-                    Text(
-                      'Pilih satu atau lebih file untuk mulai konversi.',
-                      style: textTheme.bodySmall?.copyWith(
-                        color: colorScheme.onSurfaceVariant,
-                      ),
-                    ),
-                  ],
-                ),
+                progressTitle: _progressTitle,
+                progressCompleted: _progressCompleted,
+                progressTotal: _progressTotal,
+                globalError: _globalError,
+                formatGroups: _supportedFormatGroups,
+                onPickFiles: _pickFiles,
               )
-            else
-              for (final item in _items) ...[
-                _BatchItemCard(
-                  key: ValueKey('batch-item-${item.id}'),
-                  item: item,
-                  fileSizeLabel: _formatBytes(item.fileSize),
-                  convertedSizeLabel: _formatBytes(item.convertedFileSize),
-                  enabled: !_isBusy,
-                  onTargetChanged: (value) => _onTargetChanged(item, value),
-                  onRemove: () => _removeItem(item),
-                ),
-                const SizedBox(height: 12),
-              ],
-          ],
-        ),
-      ),
-      bottomNavigationBar: DecoratedBox(
-        decoration: BoxDecoration(
-          color: colorScheme.surface,
-          border: Border(
-            top: BorderSide(color: colorScheme.outlineVariant),
-          ),
-        ),
-        child: SafeArea(
-          top: false,
-          child: Padding(
-            padding: const EdgeInsets.fromLTRB(20, 12, 20, 16),
-            child: doneItems.isNotEmpty
-                ? Row(
+            : ListView(
+                padding: const EdgeInsets.fromLTRB(16, 12, 16, 20),
+                children: [
+                  Row(
                     children: [
                       Expanded(
-                        child: FilledButton.tonalIcon(
-                          onPressed: canSave ? _saveAllToDirectory : null,
-                          icon: const Icon(Icons.folder_open_outlined),
-                          label: Text(saveLabel),
-                          style: FilledButton.styleFrom(
-                            padding: const EdgeInsets.symmetric(vertical: 14),
+                        child: OutlinedButton.icon(
+                          onPressed: _isBusy ? null : _pickFiles,
+                          icon: const Icon(Icons.add_rounded),
+                          label: const Text(
+                            'Tambah file',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                          ),
+                          style: OutlinedButton.styleFrom(
+                            padding: const EdgeInsets.symmetric(vertical: 12),
                           ),
                         ),
                       ),
-                      const SizedBox(width: 12),
-                      Expanded(
-                        child: FilledButton.icon(
-                          onPressed: canConvert ? _convertQueue : null,
-                          icon: const Icon(Icons.sync_outlined),
-                          label: Text(convertLabel),
-                          style: FilledButton.styleFrom(
-                            padding: const EdgeInsets.symmetric(vertical: 14),
+                      const SizedBox(width: 8),
+                      TextButton.icon(
+                        onPressed: _isBusy ? null : _clearAllItems,
+                        icon: const Icon(Icons.delete_sweep_outlined),
+                        label: const Text('Hapus semua'),
+                        style: TextButton.styleFrom(
+                          foregroundColor: colorScheme.error,
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 12,
+                            vertical: 12,
                           ),
                         ),
                       ),
                     ],
-                  )
-                : SizedBox(
-                    width: double.infinity,
-                    child: FilledButton.icon(
-                      onPressed: canConvert ? _convertQueue : null,
-                      icon: const Icon(Icons.sync_outlined),
-                      label: Text(convertLabel),
-                      style: FilledButton.styleFrom(
-                        padding: const EdgeInsets.symmetric(vertical: 14),
+                  ),
+
+                  if (commonTargets != null) ...[
+                    const SizedBox(height: 12),
+                    Card(
+                      elevation: 0,
+                      color: colorScheme.surfaceContainerLow,
+                      shape: RoundedRectangleBorder(
+                        borderRadius: BorderRadius.circular(14),
+                        side: BorderSide(color: colorScheme.outlineVariant),
+                      ),
+                      child: Padding(
+                        padding: const EdgeInsets.all(12),
+                        child: DropdownButtonFormField<String>(
+                          key: ValueKey(
+                            'bulk-target-${_targetsSignature(commonTargets)}-${commonSelected ?? 'none'}',
+                          ),
+                          initialValue: commonTargets.contains(commonSelected)
+                              ? commonSelected
+                              : null,
+                          isDense: true,
+                          isExpanded: true,
+                          decoration: const InputDecoration(
+                            labelText: 'Ubah semua ke',
+                            prefixIcon: Icon(Icons.auto_fix_high_outlined),
+                            border: OutlineInputBorder(),
+                            contentPadding: EdgeInsets.symmetric(
+                              horizontal: 12,
+                              vertical: 12,
+                            ),
+                          ),
+                          hint: const Text(
+                            'Pilih format untuk semua file',
+                            overflow: TextOverflow.ellipsis,
+                          ),
+                          items: commonTargets
+                              .map(
+                                (format) => DropdownMenuItem<String>(
+                                  value: format,
+                                  child: Text(
+                                    format.toUpperCase(),
+                                    overflow: TextOverflow.ellipsis,
+                                  ),
+                                ),
+                              )
+                              .toList(),
+                          onChanged: _isBusy ? null : _onBulkTargetChanged,
+                        ),
+                      ),
+                    ),
+                  ],
+
+                  if (_progressTitle != null) ...[
+                    const SizedBox(height: 12),
+                    _ProgressCard(
+                      title: _progressTitle!,
+                      completed: _progressCompleted,
+                      total: _progressTotal,
+                      summary: _progressSummary,
+                      isBusy: _isBusy,
+                    ),
+                  ],
+
+                  if (_globalError != null) ...[
+                    const SizedBox(height: 12),
+                    _StatusBanner(
+                      icon: Icons.error_outline,
+                      title: 'Terjadi kesalahan',
+                      message: _globalError!,
+                      backgroundColor: colorScheme.errorContainer,
+                      foregroundColor: colorScheme.onErrorContainer,
+                    ),
+                  ],
+
+                  const SizedBox(height: 12),
+                  Padding(
+                    padding: const EdgeInsets.symmetric(horizontal: 4),
+                    child: Text(
+                      '${_items.length} file dipilih',
+                      style: textTheme.labelMedium?.copyWith(
+                        color: colorScheme.onSurfaceVariant,
                       ),
                     ),
                   ),
+                  const SizedBox(height: 8),
+
+                  for (final item in _items) ...[
+                    _BatchItemCard(
+                      key: ValueKey('batch-item-${item.id}'),
+                      item: item,
+                      fileSizeLabel: _formatBytes(item.fileSize),
+                      convertedSizeLabel: _formatBytes(item.convertedFileSize),
+                      enabled: !_isBusy,
+                      onTargetChanged: (value) => _onTargetChanged(item, value),
+                      onRemove: () => _removeItem(item),
+                    ),
+                    const SizedBox(height: 10),
+                  ],
+                ],
+              ),
+      ),
+      bottomNavigationBar: _items.isEmpty
+          ? null
+          : DecoratedBox(
+              decoration: BoxDecoration(
+                color: colorScheme.surface,
+                border: Border(
+                  top: BorderSide(color: colorScheme.outlineVariant),
+                ),
+              ),
+              child: SafeArea(
+                top: false,
+                child: Padding(
+                  padding: const EdgeInsets.fromLTRB(16, 12, 16, 16),
+                  child: doneItems.isNotEmpty
+                      ? Row(
+                          children: [
+                            Expanded(
+                              child: FilledButton.tonalIcon(
+                                onPressed: canSave ? _saveAllToDirectory : null,
+                                icon: const Icon(Icons.folder_open_outlined),
+                                label: Text(
+                                  saveLabel,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                ),
+                                style: FilledButton.styleFrom(
+                                  padding: const EdgeInsets.symmetric(
+                                    vertical: 14,
+                                  ),
+                                ),
+                              ),
+                            ),
+                            const SizedBox(width: 12),
+                            Expanded(
+                              child: FilledButton.icon(
+                                onPressed: canConvert ? _convertQueue : null,
+                                icon: const Icon(Icons.sync_outlined),
+                                label: Text(
+                                  convertLabel,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                ),
+                                style: FilledButton.styleFrom(
+                                  padding: const EdgeInsets.symmetric(
+                                    vertical: 14,
+                                  ),
+                                ),
+                              ),
+                            ),
+                          ],
+                        )
+                      : SizedBox(
+                          width: double.infinity,
+                          child: FilledButton.icon(
+                            onPressed: canConvert ? _convertQueue : null,
+                            icon: const Icon(Icons.sync_outlined),
+                            label: Text(
+                              convertLabel,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                            ),
+                            style: FilledButton.styleFrom(
+                              padding: const EdgeInsets.symmetric(vertical: 14),
+                            ),
+                          ),
+                        ),
+                ),
+              ),
+            ),
+    );
+  }
+}
+
+class _EmptyStateView extends StatelessWidget {
+  const _EmptyStateView({
+    required this.isBusy,
+    required this.progressTitle,
+    required this.progressCompleted,
+    required this.progressTotal,
+    required this.globalError,
+    required this.formatGroups,
+    required this.onPickFiles,
+  });
+
+  final bool isBusy;
+  final String? progressTitle;
+  final int progressCompleted;
+  final int progressTotal;
+  final String? globalError;
+  final List<(String group, IconData icon, List<String> formats)> formatGroups;
+  final VoidCallback onPickFiles;
+
+  @override
+  Widget build(BuildContext context) {
+    final colorScheme = Theme.of(context).colorScheme;
+    final textTheme = Theme.of(context).textTheme;
+
+    return Center(
+      child: SingleChildScrollView(
+        padding: const EdgeInsets.all(24),
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 440),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Center(
+                child: Container(
+                  width: 76,
+                  height: 76,
+                  decoration: BoxDecoration(
+                    color: colorScheme.primaryContainer,
+                    borderRadius: BorderRadius.circular(24),
+                  ),
+                  child: Icon(
+                    Icons.transform_rounded,
+                    size: 40,
+                    color: colorScheme.onPrimaryContainer,
+                  ),
+                ),
+              ),
+              const SizedBox(height: 20),
+              Text(
+                'Konversi file secara lokal',
+                textAlign: TextAlign.center,
+                style: textTheme.headlineSmall?.copyWith(
+                  fontWeight: FontWeight.w700,
+                ),
+              ),
+              const SizedBox(height: 8),
+              Text(
+                'Pilih satu atau banyak file sekaligus. Semua proses berjalan langsung di perangkat Anda.',
+                textAlign: TextAlign.center,
+                style: textTheme.bodyMedium?.copyWith(
+                  color: colorScheme.onSurfaceVariant,
+                ),
+              ),
+              const SizedBox(height: 28),
+
+              FilledButton.icon(
+                onPressed: isBusy ? null : onPickFiles,
+                icon: const Icon(Icons.upload_file_rounded, size: 22),
+                label: const Text(
+                  'Pilih file',
+                  style: TextStyle(fontSize: 16, fontWeight: FontWeight.w600),
+                ),
+                style: FilledButton.styleFrom(
+                  minimumSize: const Size.fromHeight(56),
+                  shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(16),
+                  ),
+                ),
+              ),
+
+              if (progressTitle != null) ...[
+                const SizedBox(height: 16),
+                _ProgressCard(
+                  title: progressTitle!,
+                  completed: progressCompleted,
+                  total: progressTotal,
+                  summary: null,
+                  isBusy: isBusy,
+                ),
+              ],
+
+              if (globalError != null) ...[
+                const SizedBox(height: 16),
+                _StatusBanner(
+                  icon: Icons.error_outline,
+                  title: 'Terjadi kesalahan',
+                  message: globalError!,
+                  backgroundColor: colorScheme.errorContainer,
+                  foregroundColor: colorScheme.onErrorContainer,
+                ),
+              ],
+
+              const SizedBox(height: 28),
+              Card(
+                elevation: 0,
+                color: colorScheme.surfaceContainerLow,
+                shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(16),
+                  side: BorderSide(color: colorScheme.outlineVariant),
+                ),
+                child: Padding(
+                  padding: const EdgeInsets.all(16),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        'Format yang didukung',
+                        style: textTheme.titleSmall?.copyWith(
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                      const SizedBox(height: 12),
+                      for (var i = 0; i < formatGroups.length; i++) ...[
+                        _FormatGroupRow(
+                          group: formatGroups[i].$1,
+                          icon: formatGroups[i].$2,
+                          formats: formatGroups[i].$3,
+                        ),
+                        if (i < formatGroups.length - 1)
+                          const SizedBox(height: 10),
+                      ],
+                    ],
+                  ),
+                ),
+              ),
+            ],
           ),
         ),
       ),
+    );
+  }
+}
+
+class _FormatGroupRow extends StatelessWidget {
+  const _FormatGroupRow({
+    required this.group,
+    required this.icon,
+    required this.formats,
+  });
+
+  final String group;
+  final IconData icon;
+  final List<String> formats;
+
+  @override
+  Widget build(BuildContext context) {
+    final colorScheme = Theme.of(context).colorScheme;
+    final textTheme = Theme.of(context).textTheme;
+
+    return Row(
+      crossAxisAlignment: CrossAxisAlignment.center,
+      children: [
+        Icon(icon, size: 18, color: colorScheme.primary),
+        const SizedBox(width: 8),
+        SizedBox(
+          width: 64,
+          child: Text(
+            group,
+            style: textTheme.bodySmall?.copyWith(
+              fontWeight: FontWeight.w600,
+              color: colorScheme.onSurfaceVariant,
+            ),
+          ),
+        ),
+        const SizedBox(width: 8),
+        Expanded(
+          child: Wrap(
+            spacing: 6,
+            runSpacing: 6,
+            children: [
+              for (final format in formats)
+                Container(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 8,
+                    vertical: 3,
+                  ),
+                  decoration: BoxDecoration(
+                    color: colorScheme.surfaceContainerHighest,
+                    borderRadius: BorderRadius.circular(8),
+                  ),
+                  child: Text(
+                    format,
+                    style: textTheme.labelSmall?.copyWith(
+                      fontWeight: FontWeight.w600,
+                      color: colorScheme.onSurface,
+                    ),
+                  ),
+                ),
+            ],
+          ),
+        ),
+      ],
     );
   }
 }
@@ -771,8 +1109,9 @@ class _ProgressCard extends StatelessWidget {
     return Card(
       elevation: 0,
       color: colorScheme.surfaceContainerHighest,
+      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
       child: Padding(
-        padding: const EdgeInsets.all(16),
+        padding: const EdgeInsets.all(14),
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
@@ -796,12 +1135,15 @@ class _ProgressCard extends StatelessWidget {
                 Expanded(
                   child: Text(
                     title,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
                     style: textTheme.titleSmall?.copyWith(
                       fontWeight: FontWeight.w600,
                     ),
                   ),
                 ),
-                if (hasRatio)
+                if (hasRatio) ...[
+                  const SizedBox(width: 8),
                   Text(
                     '$completed/$total',
                     style: textTheme.titleSmall?.copyWith(
@@ -809,10 +1151,14 @@ class _ProgressCard extends StatelessWidget {
                       color: colorScheme.primary,
                     ),
                   ),
+                ],
               ],
             ),
             const SizedBox(height: 10),
-            LinearProgressIndicator(value: progressValue),
+            ClipRRect(
+              borderRadius: BorderRadius.circular(999),
+              child: LinearProgressIndicator(value: progressValue),
+            ),
             if (summary != null) ...[
               const SizedBox(height: 8),
               Text(
@@ -847,44 +1193,59 @@ class _BatchItemCard extends StatelessWidget {
   final ValueChanged<String?> onTargetChanged;
   final VoidCallback onRemove;
 
-  Widget _buildPreview(ColorScheme colorScheme) {
+  Widget _buildTypeIcon(ColorScheme colorScheme) {
     final lowerName = item.fileName.toLowerCase();
     final ext = p.extension(lowerName);
-    if (lowerName.endsWith('.tar.gz') || ext == '.tgz' || ext == '.zip') {
-      return Icon(
-        Icons.folder_zip_outlined,
-        size: 26,
-        color: colorScheme.primary,
+    final isUnreadable = item.targets.isEmpty;
+
+    if (isUnreadable) {
+      return Container(
+        width: 44,
+        height: 44,
+        decoration: BoxDecoration(
+          color: colorScheme.errorContainer,
+          borderRadius: BorderRadius.circular(12),
+        ),
+        child: Icon(
+          Icons.insert_drive_file_outlined,
+          size: 22,
+          color: colorScheme.onErrorContainer,
+        ),
       );
     }
-    if (ext == '.csv') {
-      return Icon(
+
+    final (IconData icon, Color bg, Color fg) = switch (true) {
+      _ when lowerName.endsWith('.tar.gz') || ext == '.tgz' || ext == '.zip' =>
+        (
+          Icons.folder_zip_outlined,
+          colorScheme.tertiaryContainer,
+          colorScheme.onTertiaryContainer,
+        ),
+      _ when ext == '.csv' => (
         Icons.table_chart_outlined,
-        size: 26,
-        color: colorScheme.primary,
-      );
-    }
-    if (ext == '.json') {
-      return Icon(
-        Icons.data_object_outlined,
-        size: 26,
-        color: colorScheme.primary,
-      );
-    }
-    if (item.inputPath.isEmpty) {
-      return Icon(
-        Icons.broken_image_outlined,
-        size: 26,
-        color: colorScheme.error,
-      );
-    }
-    return Image.file(
-      File(item.inputPath),
-      fit: BoxFit.cover,
-      errorBuilder: (_, _, _) => Icon(
-        Icons.image_outlined,
-        color: colorScheme.onSurfaceVariant,
+        colorScheme.secondaryContainer,
+        colorScheme.onSecondaryContainer,
       ),
+      _ when ext == '.json' => (
+        Icons.data_object_outlined,
+        colorScheme.secondaryContainer,
+        colorScheme.onSecondaryContainer,
+      ),
+      _ => (
+        Icons.image_outlined,
+        colorScheme.primaryContainer,
+        colorScheme.onPrimaryContainer,
+      ),
+    };
+
+    return Container(
+      width: 44,
+      height: 44,
+      decoration: BoxDecoration(
+        color: bg,
+        borderRadius: BorderRadius.circular(12),
+      ),
+      child: Icon(icon, size: 22, color: fg),
     );
   }
 
@@ -892,31 +1253,28 @@ class _BatchItemCard extends StatelessWidget {
   Widget build(BuildContext context) {
     final colorScheme = Theme.of(context).colorScheme;
     final textTheme = Theme.of(context).textTheme;
+    final isUnreadable = item.targets.isEmpty;
 
     return Card(
       elevation: 0,
       color: colorScheme.surfaceContainerLow,
       shape: RoundedRectangleBorder(
-        borderRadius: BorderRadius.circular(12),
-        side: BorderSide(color: colorScheme.outlineVariant),
+        borderRadius: BorderRadius.circular(16),
+        side: BorderSide(
+          color: isUnreadable
+              ? colorScheme.error.withValues(alpha: 0.45)
+              : colorScheme.outlineVariant,
+        ),
       ),
       child: Padding(
-        padding: const EdgeInsets.all(12),
+        padding: const EdgeInsets.all(14),
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
             Row(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                ClipRRect(
-                  borderRadius: BorderRadius.circular(8),
-                  child: Container(
-                    width: 48,
-                    height: 48,
-                    color: colorScheme.surfaceContainerHighest,
-                    child: _buildPreview(colorScheme),
-                  ),
-                ),
+                _buildTypeIcon(colorScheme),
                 const SizedBox(width: 12),
                 Expanded(
                   child: Column(
@@ -930,7 +1288,7 @@ class _BatchItemCard extends StatelessWidget {
                           fontWeight: FontWeight.w600,
                         ),
                       ),
-                      const SizedBox(height: 4),
+                      const SizedBox(height: 6),
                       Wrap(
                         spacing: 8,
                         runSpacing: 4,
@@ -948,10 +1306,11 @@ class _BatchItemCard extends StatelessWidget {
                     ],
                   ),
                 ),
+                const SizedBox(width: 4),
                 IconButton(
                   onPressed: enabled ? onRemove : null,
-                  icon: const Icon(Icons.close, size: 20),
-                  tooltip: 'Hapus dari daftar',
+                  icon: const Icon(Icons.close_rounded, size: 20),
+                  tooltip: 'Hapus file',
                   visualDensity: VisualDensity.compact,
                 ),
               ],
@@ -965,6 +1324,7 @@ class _BatchItemCard extends StatelessWidget {
                     ? item.selectedTarget
                     : null,
                 isDense: true,
+                isExpanded: true,
                 decoration: const InputDecoration(
                   labelText: 'Format tujuan',
                   border: OutlineInputBorder(),
@@ -973,12 +1333,18 @@ class _BatchItemCard extends StatelessWidget {
                     vertical: 10,
                   ),
                 ),
-                hint: const Text('Pilih format tujuan'),
+                hint: const Text(
+                  'Pilih format tujuan',
+                  overflow: TextOverflow.ellipsis,
+                ),
                 items: item.targets
                     .map(
                       (format) => DropdownMenuItem<String>(
                         value: format,
-                        child: Text(format.toUpperCase()),
+                        child: Text(
+                          format.toUpperCase(),
+                          overflow: TextOverflow.ellipsis,
+                        ),
                       ),
                     )
                     .toList(),
@@ -991,6 +1357,8 @@ class _BatchItemCard extends StatelessWidget {
               const SizedBox(height: 10),
               Text(
                 'Hasil: ${item.convertedFileName} ($convertedSizeLabel)',
+                maxLines: 2,
+                overflow: TextOverflow.ellipsis,
                 style: textTheme.bodySmall?.copyWith(
                   color: colorScheme.primary,
                   fontWeight: FontWeight.w500,
@@ -1011,6 +1379,8 @@ class _BatchItemCard extends StatelessWidget {
                   Expanded(
                     child: Text(
                       'Tersimpan: ${item.savedFileName}',
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
                       style: textTheme.bodySmall?.copyWith(
                         color: colorScheme.onSurfaceVariant,
                       ),
@@ -1021,17 +1391,40 @@ class _BatchItemCard extends StatelessWidget {
             ],
 
             if (item.errorMessage != null) ...[
-              const SizedBox(height: 8),
-              Text(
-                item.errorMessage!,
-                style: textTheme.bodySmall?.copyWith(
-                  color: colorScheme.error,
+              const SizedBox(height: 10),
+              Container(
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 10,
+                  vertical: 8,
+                ),
+                decoration: BoxDecoration(
+                  color: colorScheme.errorContainer.withValues(alpha: 0.65),
+                  borderRadius: BorderRadius.circular(10),
+                ),
+                child: Row(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Icon(
+                      Icons.info_outline,
+                      size: 16,
+                      color: colorScheme.onErrorContainer,
+                    ),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: Text(
+                        item.errorMessage!,
+                        style: textTheme.bodySmall?.copyWith(
+                          color: colorScheme.onErrorContainer,
+                        ),
+                      ),
+                    ),
+                  ],
                 ),
               ),
             ],
 
             if (item.saveError != null) ...[
-              const SizedBox(height: 4),
+              const SizedBox(height: 6),
               Text(
                 'Gagal menyimpan: ${item.saveError!}',
                 style: textTheme.bodySmall?.copyWith(
@@ -1139,8 +1532,9 @@ class _StatusBanner extends StatelessWidget {
     return Card(
       elevation: 0,
       color: backgroundColor,
+      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
       child: Padding(
-        padding: const EdgeInsets.all(16),
+        padding: const EdgeInsets.all(14),
         child: Row(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
