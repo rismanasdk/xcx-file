@@ -23,6 +23,10 @@ class _ConverterScreenState extends State<ConverterScreen> {
     'webp',
     'csv',
     'json',
+    'zip',
+    'tar.gz',
+    'gz',
+    'tgz',
   ];
 
   String? _inputPath;
@@ -80,7 +84,7 @@ class _ConverterScreenState extends State<ConverterScreen> {
         setState(() {
           _loadingLabel = null;
           _errorMessage =
-              'Lokasi file tidak dapat diakses. Coba pilih file PNG, JPG, WebP, CSV, atau JSON lain.';
+              'Lokasi file tidak dapat diakses. Coba pilih file PNG, JPG, WebP, CSV, JSON, ZIP, TAR.GZ, atau TGZ lain.';
         });
         return;
       }
@@ -111,7 +115,7 @@ class _ConverterScreenState extends State<ConverterScreen> {
           _convertedFileSize = null;
           _loadingLabel = null;
           _errorMessage =
-              'File tidak dapat dibaca atau format tidak didukung. Pilih file PNG, JPG, WebP, CSV, atau JSON yang valid.';
+              'File tidak dapat dibaca atau format tidak didukung. Pilih file PNG, JPG, WebP, CSV, JSON, ZIP, TAR.GZ, atau TGZ yang valid.';
         });
         return;
       }
@@ -161,7 +165,7 @@ class _ConverterScreenState extends State<ConverterScreen> {
       await outputDir.create(recursive: true);
 
       final cleanExt = target.toLowerCase().replaceFirst(RegExp(r'^\.+'), '');
-      final baseName = p.basenameWithoutExtension(inputFileName);
+      final baseName = _baseNameWithoutExtension(inputFileName);
       final safeBaseName = baseName.isEmpty ? 'converted' : baseName;
       final timestamp = DateTime.now().microsecondsSinceEpoch;
       final outputPath = p.join(
@@ -304,6 +308,14 @@ class _ConverterScreenState extends State<ConverterScreen> {
     }
   }
 
+  String _baseNameWithoutExtension(String fileName) {
+    final name = p.basename(fileName);
+    if (name.toLowerCase().endsWith('.tar.gz')) {
+      return name.substring(0, name.length - '.tar.gz'.length);
+    }
+    return p.basenameWithoutExtension(name);
+  }
+
   String _mimeTypeForFormat(String format) {
     return switch (format.toLowerCase()) {
       'png' => 'image/png',
@@ -311,6 +323,8 @@ class _ConverterScreenState extends State<ConverterScreen> {
       'webp' => 'image/webp',
       'csv' => 'text/csv',
       'json' => 'application/json',
+      'zip' => 'application/zip',
+      'tar.gz' || 'tgz' => 'application/gzip',
       _ => 'application/octet-stream',
     };
   }
@@ -349,7 +363,7 @@ class _ConverterScreenState extends State<ConverterScreen> {
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
               Text(
-                'Konversi file PNG, JPG, WebP, CSV, dan JSON secara lokal di perangkat Anda.',
+                'Konversi file PNG, JPG, WebP, CSV, JSON, ZIP, TAR.GZ, dan TGZ secara lokal di perangkat Anda.',
                 style: textTheme.bodyMedium?.copyWith(
                   color: colorScheme.onSurfaceVariant,
                 ),
@@ -555,7 +569,15 @@ class _FilePreviewCard extends StatelessWidget {
   final String fileSizeLabel;
 
   Widget _buildPreview(ColorScheme colorScheme) {
-    final ext = p.extension(fileName).toLowerCase();
+    final lowerName = fileName.toLowerCase();
+    final ext = p.extension(lowerName);
+    if (lowerName.endsWith('.tar.gz') || ext == '.tgz' || ext == '.zip') {
+      return Icon(
+        Icons.folder_zip_outlined,
+        size: 32,
+        color: colorScheme.primary,
+      );
+    }
     if (ext == '.csv') {
       return Icon(
         Icons.table_chart_outlined,

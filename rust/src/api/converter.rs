@@ -2,6 +2,10 @@ use std::path::Path;
 
 /// Returns supported output formats for a recognized image, CSV, or JSON input.
 pub fn supported_targets(input_path: String) -> Vec<String> {
+    if let Some(targets) = crate::convert::archive::supported_targets(&input_path) {
+        return targets;
+    }
+
     match extension(&input_path).as_deref() {
         Some("csv") if crate::convert::data::is_readable_csv(&input_path) => vec!["json".into()],
         Some("json") if crate::convert::data::is_convertible_json(&input_path) => {
@@ -13,6 +17,17 @@ pub fn supported_targets(input_path: String) -> Vec<String> {
 
 /// Converts an image, CSV, or JSON file to a supported format selected by the output extension.
 pub fn convert(input_path: String, output_path: String) -> Result<(), String> {
+    if let Some((input_kind, output_kind)) =
+        crate::convert::archive::conversion_kinds(&input_path, &output_path)
+    {
+        return crate::convert::archive::convert(
+            &input_path,
+            &output_path,
+            input_kind,
+            output_kind,
+        );
+    }
+
     match (
         extension(&input_path).as_deref(),
         extension(&output_path).as_deref(),
