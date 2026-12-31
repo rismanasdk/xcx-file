@@ -1,12 +1,44 @@
 import 'dart:async';
 import 'dart:io';
-import 'dart:typed_data';
 
 import 'package:file_picker/file_picker.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
+import 'package:xcx/directory_saver.dart';
 import 'package:xcx/src/rust/api/converter.dart';
+
+enum _ConversionStatus { waiting, processing, done, failed }
+
+class _BatchItem {
+  _BatchItem({
+    required this.id,
+    required this.inputPath,
+    required this.fileName,
+    required this.fileSize,
+    required this.targets,
+    this.status = _ConversionStatus.waiting,
+    this.errorMessage,
+  });
+
+  final int id;
+  final String inputPath;
+  final String fileName;
+  final int? fileSize;
+  final List<String> targets;
+
+  String? selectedTarget;
+  _ConversionStatus status;
+  String? errorMessage;
+
+  String? convertedOutputPath;
+  String? convertedFileName;
+  String? convertedFormat;
+  int? convertedFileSize;
+
+  String? savedFileName;
+  String? saveError;
+}
 
 class ConverterScreen extends StatefulWidget {
   const ConverterScreen({super.key});
@@ -29,271 +61,448 @@ class _ConverterScreenState extends State<ConverterScreen> {
     'tgz',
   ];
 
-  String? _inputPath;
-  String? _inputFileName;
-  int? _inputFileSize;
+  final List<_BatchItem> _items = [];
+  int _nextItemId = 0;
 
-  List<String> _targets = const [];
-  String? _selectedTarget;
-  int _pickGeneration = 0;
-
-  String? _convertedOutputPath;
-  String? _convertedFileName;
-  String? _convertedFormat;
-  int? _convertedFileSize;
-
-  String? _savedMessage;
-  String? _errorMessage;
-
-  String? _loadingLabel;
-  bool get _isBusy => _loadingLabel != null;
+  bool _isBusy = false;
+  String? _progressTitle;
+  int _progressCompleted = 0;
+  int _progressTotal = 0;
+  String? _progressSummary;
+  String? _globalError;
 
   @override
   void dispose() {
-    final pathToClean = _convertedOutputPath;
-    if (pathToClean != null) {
-      unawaited(_deleteFileIfExists(pathToClean));
+    for (final item in _items) {
+      final pathToClean = item.convertedOutputPath;
+      if (pathToClean != null) {
+        unawaited(_deleteFileIfExists(pathToClean));
+      }
     }
     super.dispose();
   }
 
-  Future<void> _pickFile() async {
+  List<_BatchItem> get _convertibleItems => _items
+      .where(
+        (item) =>
+            item.targets.isNotEmpty &&
+            item.selectedTarget != null &&
+            item.status != _ConversionStatus.done,
+      )
+      .toList();
+
+  List<_BatchItem> get _doneItems => _items
+      .where(
+        (item) =>
+            item.status == _ConversionStatus.done &&
+            item.convertedOutputPath != null &&
+            item.convertedFileName != null &&
+            item.convertedFormat != null,
+      )
+      .toList();
+
+  List<_BatchItem> get _unsavedDoneItems =>
+      _doneItems.where((item) => item.savedFileName == null).toList();
+
+  Future<void> _pickFiles() async {
     if (_isBusy) return;
 
     setState(() {
-      _errorMessage = null;
-      _savedMessage = null;
-      _loadingLabel = 'Membuka pemilih file...';
+      _globalError = null;
+      _isBusy = true;
+      _progressTitle = 'Membuka pemilih file...';
+      _progressCompleted = 0;
+      _progressTotal = 0;
+      _progressSummary = null;
     });
 
     try {
-      final file = await FilePicker.pickFile(
+      final files = await FilePicker.pickFiles(
         type: FileType.custom,
         allowedExtensions: _allowedExtensions,
       );
 
       if (!mounted) return;
 
-      if (file == null) {
-        setState(() => _loadingLabel = null);
-        return;
-      }
-
-      final inputPath = file.path;
-      if (inputPath == null || inputPath.isEmpty) {
+      if (files.isEmpty) {
         setState(() {
-          _loadingLabel = null;
-          _errorMessage =
-              'Lokasi file tidak dapat diakses. Coba pilih file PNG, JPG, WebP, CSV, JSON, ZIP, TAR.GZ, atau TGZ lain.';
-        });
-        return;
-      }
-
-      setState(() => _loadingLabel = 'Memeriksa format tujuan...');
-
-      final previousOutput = _convertedOutputPath;
-      if (previousOutput != null) {
-        unawaited(_deleteFileIfExists(previousOutput));
-      }
-
-      final fileSize = file.lengthSync() ?? await file.length();
-      final targets = await supportedTargets(inputPath: inputPath);
-
-      if (!mounted) return;
-
-      if (targets.isEmpty) {
-        setState(() {
-          _pickGeneration++;
-          _inputPath = inputPath;
-          _inputFileName = file.name;
-          _inputFileSize = fileSize;
-          _targets = const [];
-          _selectedTarget = null;
-          _convertedOutputPath = null;
-          _convertedFileName = null;
-          _convertedFormat = null;
-          _convertedFileSize = null;
-          _loadingLabel = null;
-          _errorMessage =
-              'File tidak dapat dibaca atau format tidak didukung. Pilih file PNG, JPG, WebP, CSV, JSON, ZIP, TAR.GZ, atau TGZ yang valid.';
+          _isBusy = false;
+          _progressTitle = null;
         });
         return;
       }
 
       setState(() {
-        _pickGeneration++;
-        _inputPath = inputPath;
-        _inputFileName = file.name;
-        _inputFileSize = fileSize;
-        _targets = targets;
-        _selectedTarget = null;
-        _convertedOutputPath = null;
-        _convertedFileName = null;
-        _convertedFormat = null;
-        _convertedFileSize = null;
-        _loadingLabel = null;
+        _progressTitle = 'Memeriksa format yang didukung...';
+        _progressCompleted = 0;
+        _progressTotal = files.length;
+      });
+
+      final newItems = <_BatchItem>[];
+
+      for (final file in files) {
+        final inputPath = file.path;
+        final fileSize = file.lengthSync() ?? await file.length();
+
+        if (inputPath == null || inputPath.isEmpty) {
+          newItems.add(
+            _BatchItem(
+              id: _nextItemId++,
+              inputPath: '',
+              fileName: file.name,
+              fileSize: fileSize,
+              targets: const [],
+              status: _ConversionStatus.failed,
+              errorMessage: 'Lokasi file tidak dapat diakses.',
+            ),
+          );
+        } else {
+          try {
+            final targets = await supportedTargets(inputPath: inputPath);
+            if (targets.isEmpty) {
+              newItems.add(
+                _BatchItem(
+                  id: _nextItemId++,
+                  inputPath: inputPath,
+                  fileName: file.name,
+                  fileSize: fileSize,
+                  targets: const [],
+                  status: _ConversionStatus.failed,
+                  errorMessage:
+                      'File tidak dapat dibaca atau format tidak didukung.',
+                ),
+              );
+            } else {
+              newItems.add(
+                _BatchItem(
+                  id: _nextItemId++,
+                  inputPath: inputPath,
+                  fileName: file.name,
+                  fileSize: fileSize,
+                  targets: targets,
+                ),
+              );
+            }
+          } catch (error) {
+            newItems.add(
+              _BatchItem(
+                id: _nextItemId++,
+                inputPath: inputPath,
+                fileName: file.name,
+                fileSize: fileSize,
+                targets: const [],
+                status: _ConversionStatus.failed,
+                errorMessage: _formatError(error),
+              ),
+            );
+          }
+        }
+
+        if (!mounted) return;
+        setState(() {
+          _progressCompleted++;
+        });
+      }
+
+      setState(() {
+        _items.addAll(newItems);
+        _isBusy = false;
+        _progressTitle = null;
+        _progressCompleted = 0;
+        _progressTotal = 0;
       });
     } catch (error) {
       if (!mounted) return;
       setState(() {
-        _loadingLabel = null;
-        _errorMessage = 'Gagal memilih file: ${_formatError(error)}';
+        _isBusy = false;
+        _progressTitle = null;
+        _progressCompleted = 0;
+        _progressTotal = 0;
+        _globalError = 'Gagal memilih file: ${_formatError(error)}';
       });
     }
   }
 
-  Future<void> _convertFile() async {
-    final inputPath = _inputPath;
-    final inputFileName = _inputFileName;
-    final target = _selectedTarget;
+  Future<void> _convertQueue() async {
+    final queue = _convertibleItems;
+    if (_isBusy || queue.isEmpty) return;
 
-    if (_isBusy || inputPath == null || inputFileName == null || target == null) {
-      return;
-    }
+    final queueIds = queue.map((item) => item.id).toSet();
+    final usedNames = <String>{
+      for (final item in _items)
+        if (!queueIds.contains(item.id) && item.convertedFileName != null)
+          item.convertedFileName!.toLowerCase(),
+    };
 
     setState(() {
-      _errorMessage = null;
-      _savedMessage = null;
-      _loadingLabel = 'Mengonversi file ke ${target.toUpperCase()}...';
+      _globalError = null;
+      _isBusy = true;
+      _progressTitle = 'Mengonversi file...';
+      _progressCompleted = 0;
+      _progressTotal = queue.length;
+      _progressSummary = null;
     });
 
-    final previousOutput = _convertedOutputPath;
-
+    Directory outputDir;
     try {
       final tempDir = await getTemporaryDirectory();
-      final outputDir = Directory(p.join(tempDir.path, 'xcx_converted'));
+      outputDir = Directory(p.join(tempDir.path, 'xcx_converted'));
       await outputDir.create(recursive: true);
-
-      final cleanExt = target.toLowerCase().replaceFirst(RegExp(r'^\.+'), '');
-      final baseName = _baseNameWithoutExtension(inputFileName);
-      final safeBaseName = baseName.isEmpty ? 'converted' : baseName;
-      final timestamp = DateTime.now().microsecondsSinceEpoch;
-      final outputPath = p.join(
-        outputDir.path,
-        '${safeBaseName}_$timestamp.$cleanExt',
-      );
-
-      await convert(inputPath: inputPath, outputPath: outputPath);
-
-      final outputFile = File(outputPath);
-      if (!await outputFile.exists()) {
-        throw StateError('File hasil konversi tidak ditemukan.');
-      }
-
-      final outputSize = await outputFile.length();
-
-      if (previousOutput != null && previousOutput != outputPath) {
-        unawaited(_deleteFileIfExists(previousOutput));
-      }
-
-      if (!mounted) {
-        unawaited(_deleteFileIfExists(outputPath));
-        return;
-      }
-
-      setState(() {
-        _convertedOutputPath = outputPath;
-        _convertedFileName = '$safeBaseName.$cleanExt';
-        _convertedFormat = cleanExt;
-        _convertedFileSize = outputSize;
-        _loadingLabel = null;
-      });
     } catch (error) {
       if (!mounted) return;
       setState(() {
-        _loadingLabel = null;
-        _errorMessage = 'Konversi gagal: ${_formatError(error)}';
+        _isBusy = false;
+        _progressTitle = null;
+        _progressTotal = 0;
+        _globalError =
+            'Gagal menyiapkan folder sementara: ${_formatError(error)}';
       });
+      return;
     }
+
+    var successCount = 0;
+    var failureCount = 0;
+
+    for (final item in queue) {
+      if (!mounted) return;
+
+      final target = item.selectedTarget;
+      if (target == null) continue;
+
+      final previousOutput = item.convertedOutputPath;
+
+      setState(() {
+        item.status = _ConversionStatus.processing;
+        item.errorMessage = null;
+        item.saveError = null;
+        item.savedFileName = null;
+      });
+
+      try {
+        final cleanExt = target.toLowerCase().replaceFirst(RegExp(r'^\.+'), '');
+        final baseName = _baseNameWithoutExtension(item.fileName);
+        final safeBaseName = baseName.isEmpty ? 'converted' : baseName;
+        final desiredName = '$safeBaseName.$cleanExt';
+        final uniqueDisplayName = _reserveUniqueName(desiredName, usedNames);
+
+        final timestamp = DateTime.now().microsecondsSinceEpoch;
+        final outputPath = p.join(
+          outputDir.path,
+          '${item.id}_${timestamp}_$uniqueDisplayName',
+        );
+
+        await convert(inputPath: item.inputPath, outputPath: outputPath);
+
+        final outputFile = File(outputPath);
+        if (!await outputFile.exists()) {
+          throw StateError('File hasil konversi tidak ditemukan.');
+        }
+
+        final outputSize = await outputFile.length();
+
+        if (previousOutput != null && previousOutput != outputPath) {
+          unawaited(_deleteFileIfExists(previousOutput));
+        }
+
+        if (!mounted) {
+          unawaited(_deleteFileIfExists(outputPath));
+          return;
+        }
+
+        successCount++;
+        setState(() {
+          item.convertedOutputPath = outputPath;
+          item.convertedFileName = uniqueDisplayName;
+          item.convertedFormat = cleanExt;
+          item.convertedFileSize = outputSize;
+          item.status = _ConversionStatus.done;
+          item.errorMessage = null;
+          _progressCompleted++;
+        });
+      } catch (error) {
+        if (!mounted) return;
+        failureCount++;
+        setState(() {
+          item.status = _ConversionStatus.failed;
+          item.errorMessage = _formatError(error);
+          _progressCompleted++;
+        });
+      }
+    }
+
+    if (!mounted) return;
+
+    setState(() {
+      _isBusy = false;
+      _progressTitle = 'Konversi selesai';
+      _progressSummary = failureCount == 0
+          ? '$successCount file berhasil dikonversi.'
+          : '$successCount berhasil, $failureCount gagal.';
+    });
   }
 
-  Future<void> _saveConvertedFile() async {
-    final outputPath = _convertedOutputPath;
-    final outputFileName = _convertedFileName;
-    final outputFormat = _convertedFormat;
+  Future<void> _saveAllToDirectory() async {
+    final unsaved = _unsavedDoneItems;
+    final toSave = unsaved.isNotEmpty ? unsaved : _doneItems;
+    if (_isBusy || toSave.isEmpty) return;
 
-    if (_isBusy ||
-        outputPath == null ||
-        outputFileName == null ||
-        outputFormat == null) {
+    setState(() {
+      _globalError = null;
+      _isBusy = true;
+      _progressTitle = 'Membuka pemilih folder...';
+      _progressCompleted = 0;
+      _progressTotal = 0;
+      _progressSummary = null;
+    });
+
+    final String? directoryHandle;
+    try {
+      directoryHandle = await DirectorySaver.pickDirectory();
+    } catch (error) {
+      if (!mounted) return;
+      setState(() {
+        _isBusy = false;
+        _progressTitle = null;
+        _globalError = 'Gagal membuka pemilih folder: ${_formatError(error)}';
+      });
+      return;
+    }
+
+    if (!mounted) return;
+
+    if (directoryHandle == null) {
+      setState(() {
+        _isBusy = false;
+        _progressTitle = null;
+      });
       return;
     }
 
     setState(() {
-      _errorMessage = null;
-      _savedMessage = null;
-      _loadingLabel = 'Menyimpan file...';
+      _progressTitle = 'Menyimpan file ke folder...';
+      _progressCompleted = 0;
+      _progressTotal = toSave.length;
     });
 
-    try {
-      final file = File(outputPath);
-      if (!await file.exists()) {
-        throw StateError(
-          'File sementara hasil konversi sudah tidak tersedia. Silakan konversi ulang.',
-        );
-      }
+    var savedCount = 0;
+    var failedCount = 0;
 
-      final mimeType = _mimeTypeForFormat(outputFormat);
-      final Uri? savedUri;
-
-      if (FilePicker.supportsSaveFileFromStream) {
-        final stream = file.openRead().map(Uint8List.fromList);
-        savedUri = await FilePicker.saveFileFromStream(
-          dialogTitle: 'Simpan hasil konversi',
-          fileName: outputFileName,
-          mimeType: mimeType,
-          data: stream,
-        );
-      } else {
-        final bytes = await file.readAsBytes();
-        savedUri = await FilePicker.saveFile(
-          dialogTitle: 'Simpan hasil konversi',
-          fileName: outputFileName,
-          mimeType: mimeType,
-          bytes: bytes,
-        );
-      }
-
+    for (final item in toSave) {
       if (!mounted) return;
 
-      if (savedUri == null) {
-        setState(() => _loadingLabel = null);
-        return;
+      final sourcePath = item.convertedOutputPath;
+      final fileName = item.convertedFileName;
+      final format = item.convertedFormat;
+      if (sourcePath == null || fileName == null || format == null) {
+        failedCount++;
+        setState(() {
+          item.saveError = 'File sementara tidak tersedia.';
+          _progressCompleted++;
+        });
+        continue;
       }
 
-      final message = 'File "$outputFileName" berhasil disimpan.';
-      setState(() {
-        _loadingLabel = null;
-        _savedMessage = message;
-      });
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text(message)),
-      );
-    } catch (error) {
-      if (!mounted) return;
-      setState(() {
-        _loadingLabel = null;
-        _errorMessage = 'Gagal menyimpan file: ${_formatError(error)}';
-      });
+      try {
+        final actualName = await DirectorySaver.copyFileToDirectory(
+          directoryHandle: directoryHandle,
+          sourcePath: sourcePath,
+          fileName: fileName,
+          mimeType: _mimeTypeForFormat(format),
+        );
+
+        if (!mounted) return;
+        savedCount++;
+        setState(() {
+          item.savedFileName = actualName;
+          item.saveError = null;
+          _progressCompleted++;
+        });
+      } catch (error) {
+        if (!mounted) return;
+        failedCount++;
+        setState(() {
+          item.saveError = _formatError(error);
+          _progressCompleted++;
+        });
+      }
     }
+
+    if (!mounted) return;
+
+    final summary = failedCount == 0
+        ? '$savedCount file berhasil disimpan ke folder tujuan.'
+        : '$savedCount tersimpan, $failedCount gagal disimpan.';
+
+    setState(() {
+      _isBusy = false;
+      _progressTitle = 'Penyimpanan selesai';
+      _progressSummary = summary;
+    });
+
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(content: Text(summary)),
+    );
   }
 
-  void _onTargetChanged(String? value) {
-    if (value == null || value == _selectedTarget) return;
+  void _onTargetChanged(_BatchItem item, String? value) {
+    if (_isBusy || value == null || value == item.selectedTarget) return;
 
-    final previousOutput = _convertedOutputPath;
+    final previousOutput = item.convertedOutputPath;
     if (previousOutput != null) {
       unawaited(_deleteFileIfExists(previousOutput));
     }
 
     setState(() {
-      _selectedTarget = value;
-      _convertedOutputPath = null;
-      _convertedFileName = null;
-      _convertedFormat = null;
-      _convertedFileSize = null;
-      _savedMessage = null;
-      _errorMessage = null;
+      item.selectedTarget = value;
+      item.status = _ConversionStatus.waiting;
+      item.errorMessage = null;
+      item.convertedOutputPath = null;
+      item.convertedFileName = null;
+      item.convertedFormat = null;
+      item.convertedFileSize = null;
+      item.savedFileName = null;
+      item.saveError = null;
+      _globalError = null;
+    });
+  }
+
+  void _removeItem(_BatchItem item) {
+    if (_isBusy) return;
+
+    final pathToClean = item.convertedOutputPath;
+    if (pathToClean != null) {
+      unawaited(_deleteFileIfExists(pathToClean));
+    }
+
+    setState(() {
+      _items.removeWhere((element) => element.id == item.id);
+      if (_items.isEmpty) {
+        _progressTitle = null;
+        _progressCompleted = 0;
+        _progressTotal = 0;
+        _progressSummary = null;
+        _globalError = null;
+      }
+    });
+  }
+
+  void _clearAllItems() {
+    if (_isBusy) return;
+
+    for (final item in _items) {
+      final pathToClean = item.convertedOutputPath;
+      if (pathToClean != null) {
+        unawaited(_deleteFileIfExists(pathToClean));
+      }
+    }
+
+    setState(() {
+      _items.clear();
+      _progressTitle = null;
+      _progressCompleted = 0;
+      _progressTotal = 0;
+      _progressSummary = null;
+      _globalError = null;
     });
   }
 
@@ -308,12 +517,25 @@ class _ConverterScreenState extends State<ConverterScreen> {
     }
   }
 
-  String _baseNameWithoutExtension(String fileName) {
-    final name = p.basename(fileName);
-    if (name.toLowerCase().endsWith('.tar.gz')) {
-      return name.substring(0, name.length - '.tar.gz'.length);
+  String _reserveUniqueName(String desiredName, Set<String> usedNamesLower) {
+    if (usedNamesLower.add(desiredName.toLowerCase())) {
+      return desiredName;
     }
-    return p.basenameWithoutExtension(name);
+
+    final (stem, ext) = DirectorySaver.splitFileName(desiredName);
+    var counter = 1;
+    while (true) {
+      final candidate = '$stem ($counter)$ext';
+      if (usedNamesLower.add(candidate.toLowerCase())) {
+        return candidate;
+      }
+      counter++;
+    }
+  }
+
+  String _baseNameWithoutExtension(String fileName) {
+    final (stem, _) = DirectorySaver.splitFileName(fileName);
+    return stem;
   }
 
   String _mimeTypeForFormat(String format) {
@@ -348,184 +570,125 @@ class _ConverterScreenState extends State<ConverterScreen> {
   Widget build(BuildContext context) {
     final colorScheme = Theme.of(context).colorScheme;
     final textTheme = Theme.of(context).textTheme;
-    final canConvert =
-        !_isBusy && _inputPath != null && _selectedTarget != null;
-    final canSave = !_isBusy && _convertedOutputPath != null;
+
+    final readyToConvert = _convertibleItems;
+    final doneItems = _doneItems;
+    final unsavedItems = _unsavedDoneItems;
+
+    final canConvert = !_isBusy && readyToConvert.isNotEmpty;
+    final canSave = !_isBusy && doneItems.isNotEmpty;
+
+    final saveLabel = unsavedItems.isNotEmpty
+        ? 'Simpan (${unsavedItems.length})'
+        : 'Simpan Lagi (${doneItems.length})';
+    final convertLabel = readyToConvert.isNotEmpty
+        ? 'Convert (${readyToConvert.length})'
+        : 'Convert';
 
     return Scaffold(
       appBar: AppBar(
         title: const Text('XCX Converter'),
       ),
       body: SafeArea(
-        child: SingleChildScrollView(
+        child: ListView(
           padding: const EdgeInsets.all(20),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              Text(
-                'Konversi file PNG, JPG, WebP, CSV, JSON, ZIP, TAR.GZ, dan TGZ secara lokal di perangkat Anda.',
-                style: textTheme.bodyMedium?.copyWith(
-                  color: colorScheme.onSurfaceVariant,
-                ),
+          children: [
+            Text(
+              'Konversi satu atau banyak file PNG, JPG, WebP, CSV, JSON, ZIP, TAR.GZ, dan TGZ secara lokal.',
+              style: textTheme.bodyMedium?.copyWith(
+                color: colorScheme.onSurfaceVariant,
               ),
-              const SizedBox(height: 20),
+            ),
+            const SizedBox(height: 16),
 
-              // Langkah 1: Pilih file
-              OutlinedButton.icon(
-                onPressed: _isBusy ? null : _pickFile,
-                icon: const Icon(Icons.upload_file_outlined),
-                label: Text(_inputPath == null ? 'Pilih File' : 'Ganti File'),
-                style: OutlinedButton.styleFrom(
-                  padding: const EdgeInsets.symmetric(vertical: 14),
-                ),
-              ),
-
-              if (_inputPath != null) ...[
-                const SizedBox(height: 16),
-                _FilePreviewCard(
-                  filePath: _inputPath!,
-                  fileName: _inputFileName ?? p.basename(_inputPath!),
-                  fileSizeLabel: _formatBytes(_inputFileSize),
-                ),
-              ],
-
-              const SizedBox(height: 20),
-
-              // Langkah 2: Format tujuan
-              DropdownButtonFormField<String>(
-                key: ValueKey('target-dropdown-$_pickGeneration'),
-                initialValue: _targets.contains(_selectedTarget)
-                    ? _selectedTarget
-                    : null,
-                decoration: const InputDecoration(
-                  labelText: 'Format tujuan',
-                  border: OutlineInputBorder(),
-                  prefixIcon: Icon(Icons.transform_outlined),
-                ),
-                hint: Text(
-                  _inputPath == null
-                      ? 'Pilih file terlebih dahulu'
-                      : _targets.isEmpty
-                      ? 'Tidak ada format tersedia'
-                      : 'Pilih format tujuan',
-                ),
-                items: _targets
-                    .map(
-                      (format) => DropdownMenuItem<String>(
-                        value: format,
-                        child: Text(format.toUpperCase()),
-                      ),
-                    )
-                    .toList(),
-                onChanged: (_isBusy || _targets.isEmpty) ? null : _onTargetChanged,
-              ),
-
-              if (_loadingLabel != null) ...[
-                const SizedBox(height: 20),
-                Card(
-                  elevation: 0,
-                  color: colorScheme.surfaceContainerHighest,
-                  child: Padding(
-                    padding: const EdgeInsets.all(16),
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Row(
-                          children: [
-                            const SizedBox(
-                              width: 18,
-                              height: 18,
-                              child: CircularProgressIndicator(strokeWidth: 2.5),
-                            ),
-                            const SizedBox(width: 12),
-                            Expanded(
-                              child: Text(
-                                _loadingLabel!,
-                                style: textTheme.bodyMedium,
-                              ),
-                            ),
-                          ],
-                        ),
-                        const SizedBox(height: 12),
-                        const LinearProgressIndicator(),
-                      ],
+            Row(
+              children: [
+                Expanded(
+                  child: OutlinedButton.icon(
+                    onPressed: _isBusy ? null : _pickFiles,
+                    icon: const Icon(Icons.upload_file_outlined),
+                    label: Text(_items.isEmpty ? 'Pilih File' : 'Tambah File'),
+                    style: OutlinedButton.styleFrom(
+                      padding: const EdgeInsets.symmetric(vertical: 14),
                     ),
                   ),
                 ),
-              ],
-
-              if (_errorMessage != null) ...[
-                const SizedBox(height: 20),
-                _StatusBanner(
-                  icon: Icons.error_outline,
-                  title: 'Terjadi kesalahan',
-                  message: _errorMessage!,
-                  backgroundColor: colorScheme.errorContainer,
-                  foregroundColor: colorScheme.onErrorContainer,
-                ),
-              ],
-
-              if (_convertedOutputPath != null) ...[
-                const SizedBox(height: 20),
-                Card(
-                  elevation: 0,
-                  color: colorScheme.primaryContainer,
-                  child: Padding(
-                    padding: const EdgeInsets.all(16),
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.stretch,
-                      children: [
-                        Row(
-                          children: [
-                            Icon(
-                              Icons.check_circle_outline,
-                              color: colorScheme.onPrimaryContainer,
-                            ),
-                            const SizedBox(width: 10),
-                            Expanded(
-                              child: Text(
-                                'Konversi selesai',
-                                style: textTheme.titleSmall?.copyWith(
-                                  color: colorScheme.onPrimaryContainer,
-                                  fontWeight: FontWeight.w600,
-                                ),
-                              ),
-                            ),
-                          ],
-                        ),
-                        const SizedBox(height: 8),
-                        Text(
-                          '${_convertedFileName ?? ''} (${_formatBytes(_convertedFileSize)})',
-                          style: textTheme.bodyMedium?.copyWith(
-                            color: colorScheme.onPrimaryContainer,
-                          ),
-                        ),
-                        if (_savedMessage != null) ...[
-                          const SizedBox(height: 8),
-                          Text(
-                            _savedMessage!,
-                            style: textTheme.bodySmall?.copyWith(
-                              color: colorScheme.onPrimaryContainer,
-                              fontWeight: FontWeight.w600,
-                            ),
-                          ),
-                        ],
-                        const SizedBox(height: 14),
-                        FilledButton.icon(
-                          onPressed: canSave ? _saveConvertedFile : null,
-                          icon: const Icon(Icons.save_alt_outlined),
-                          label: const Text('Simpan'),
-                          style: FilledButton.styleFrom(
-                            padding: const EdgeInsets.symmetric(vertical: 14),
-                          ),
-                        ),
-                      ],
-                    ),
+                if (_items.isNotEmpty) ...[
+                  const SizedBox(width: 12),
+                  TextButton.icon(
+                    onPressed: _isBusy ? null : _clearAllItems,
+                    icon: const Icon(Icons.delete_outline),
+                    label: const Text('Hapus'),
                   ),
-                ),
+                ],
               ],
+            ),
+
+            if (_progressTitle != null) ...[
+              const SizedBox(height: 16),
+              _ProgressCard(
+                title: _progressTitle!,
+                completed: _progressCompleted,
+                total: _progressTotal,
+                summary: _progressSummary,
+                isBusy: _isBusy,
+              ),
             ],
-          ),
+
+            if (_globalError != null) ...[
+              const SizedBox(height: 16),
+              _StatusBanner(
+                icon: Icons.error_outline,
+                title: 'Terjadi kesalahan',
+                message: _globalError!,
+                backgroundColor: colorScheme.errorContainer,
+                foregroundColor: colorScheme.onErrorContainer,
+              ),
+            ],
+
+            const SizedBox(height: 16),
+
+            if (_items.isEmpty)
+              Padding(
+                padding: const EdgeInsets.symmetric(vertical: 40),
+                child: Column(
+                  children: [
+                    Icon(
+                      Icons.collections_outlined,
+                      size: 48,
+                      color: colorScheme.outline,
+                    ),
+                    const SizedBox(height: 12),
+                    Text(
+                      'Belum ada file dipilih.',
+                      style: textTheme.titleSmall?.copyWith(
+                        color: colorScheme.onSurfaceVariant,
+                      ),
+                    ),
+                    const SizedBox(height: 4),
+                    Text(
+                      'Pilih satu atau lebih file untuk mulai konversi.',
+                      style: textTheme.bodySmall?.copyWith(
+                        color: colorScheme.onSurfaceVariant,
+                      ),
+                    ),
+                  ],
+                ),
+              )
+            else
+              for (final item in _items) ...[
+                _BatchItemCard(
+                  key: ValueKey('batch-item-${item.id}'),
+                  item: item,
+                  fileSizeLabel: _formatBytes(item.fileSize),
+                  convertedSizeLabel: _formatBytes(item.convertedFileSize),
+                  enabled: !_isBusy,
+                  onTargetChanged: (value) => _onTargetChanged(item, value),
+                  onRemove: () => _removeItem(item),
+                ),
+                const SizedBox(height: 12),
+              ],
+          ],
         ),
       ),
       bottomNavigationBar: DecoratedBox(
@@ -539,17 +702,43 @@ class _ConverterScreenState extends State<ConverterScreen> {
           top: false,
           child: Padding(
             padding: const EdgeInsets.fromLTRB(20, 12, 20, 16),
-            child: SizedBox(
-              width: double.infinity,
-              child: FilledButton.icon(
-                onPressed: canConvert ? _convertFile : null,
-                icon: const Icon(Icons.sync_outlined),
-                label: const Text('Convert'),
-                style: FilledButton.styleFrom(
-                  padding: const EdgeInsets.symmetric(vertical: 14),
-                ),
-              ),
-            ),
+            child: doneItems.isNotEmpty
+                ? Row(
+                    children: [
+                      Expanded(
+                        child: FilledButton.tonalIcon(
+                          onPressed: canSave ? _saveAllToDirectory : null,
+                          icon: const Icon(Icons.folder_open_outlined),
+                          label: Text(saveLabel),
+                          style: FilledButton.styleFrom(
+                            padding: const EdgeInsets.symmetric(vertical: 14),
+                          ),
+                        ),
+                      ),
+                      const SizedBox(width: 12),
+                      Expanded(
+                        child: FilledButton.icon(
+                          onPressed: canConvert ? _convertQueue : null,
+                          icon: const Icon(Icons.sync_outlined),
+                          label: Text(convertLabel),
+                          style: FilledButton.styleFrom(
+                            padding: const EdgeInsets.symmetric(vertical: 14),
+                          ),
+                        ),
+                      ),
+                    ],
+                  )
+                : SizedBox(
+                    width: double.infinity,
+                    child: FilledButton.icon(
+                      onPressed: canConvert ? _convertQueue : null,
+                      icon: const Icon(Icons.sync_outlined),
+                      label: Text(convertLabel),
+                      style: FilledButton.styleFrom(
+                        padding: const EdgeInsets.symmetric(vertical: 14),
+                      ),
+                    ),
+                  ),
           ),
         ),
       ),
@@ -557,43 +746,140 @@ class _ConverterScreenState extends State<ConverterScreen> {
   }
 }
 
-class _FilePreviewCard extends StatelessWidget {
-  const _FilePreviewCard({
-    required this.filePath,
-    required this.fileName,
-    required this.fileSizeLabel,
+class _ProgressCard extends StatelessWidget {
+  const _ProgressCard({
+    required this.title,
+    required this.completed,
+    required this.total,
+    required this.summary,
+    required this.isBusy,
   });
 
-  final String filePath;
-  final String fileName;
+  final String title;
+  final int completed;
+  final int total;
+  final String? summary;
+  final bool isBusy;
+
+  @override
+  Widget build(BuildContext context) {
+    final colorScheme = Theme.of(context).colorScheme;
+    final textTheme = Theme.of(context).textTheme;
+    final hasRatio = total > 0;
+    final progressValue = hasRatio ? (completed / total).clamp(0.0, 1.0) : null;
+
+    return Card(
+      elevation: 0,
+      color: colorScheme.surfaceContainerHighest,
+      child: Padding(
+        padding: const EdgeInsets.all(16),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(
+              children: [
+                if (isBusy) ...[
+                  const SizedBox(
+                    width: 16,
+                    height: 16,
+                    child: CircularProgressIndicator(strokeWidth: 2.2),
+                  ),
+                  const SizedBox(width: 10),
+                ] else ...[
+                  Icon(
+                    Icons.task_alt_outlined,
+                    size: 18,
+                    color: colorScheme.primary,
+                  ),
+                  const SizedBox(width: 8),
+                ],
+                Expanded(
+                  child: Text(
+                    title,
+                    style: textTheme.titleSmall?.copyWith(
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                ),
+                if (hasRatio)
+                  Text(
+                    '$completed/$total',
+                    style: textTheme.titleSmall?.copyWith(
+                      fontWeight: FontWeight.w700,
+                      color: colorScheme.primary,
+                    ),
+                  ),
+              ],
+            ),
+            const SizedBox(height: 10),
+            LinearProgressIndicator(value: progressValue),
+            if (summary != null) ...[
+              const SizedBox(height: 8),
+              Text(
+                summary!,
+                style: textTheme.bodySmall?.copyWith(
+                  color: colorScheme.onSurfaceVariant,
+                ),
+              ),
+            ],
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _BatchItemCard extends StatelessWidget {
+  const _BatchItemCard({
+    super.key,
+    required this.item,
+    required this.fileSizeLabel,
+    required this.convertedSizeLabel,
+    required this.enabled,
+    required this.onTargetChanged,
+    required this.onRemove,
+  });
+
+  final _BatchItem item;
   final String fileSizeLabel;
+  final String convertedSizeLabel;
+  final bool enabled;
+  final ValueChanged<String?> onTargetChanged;
+  final VoidCallback onRemove;
 
   Widget _buildPreview(ColorScheme colorScheme) {
-    final lowerName = fileName.toLowerCase();
+    final lowerName = item.fileName.toLowerCase();
     final ext = p.extension(lowerName);
     if (lowerName.endsWith('.tar.gz') || ext == '.tgz' || ext == '.zip') {
       return Icon(
         Icons.folder_zip_outlined,
-        size: 32,
+        size: 26,
         color: colorScheme.primary,
       );
     }
     if (ext == '.csv') {
       return Icon(
         Icons.table_chart_outlined,
-        size: 32,
+        size: 26,
         color: colorScheme.primary,
       );
     }
     if (ext == '.json') {
       return Icon(
         Icons.data_object_outlined,
-        size: 32,
+        size: 26,
         color: colorScheme.primary,
       );
     }
+    if (item.inputPath.isEmpty) {
+      return Icon(
+        Icons.broken_image_outlined,
+        size: 26,
+        color: colorScheme.error,
+      );
+    }
     return Image.file(
-      File(filePath),
+      File(item.inputPath),
       fit: BoxFit.cover,
       errorBuilder: (_, _, _) => Icon(
         Icons.image_outlined,
@@ -616,42 +902,216 @@ class _FilePreviewCard extends StatelessWidget {
       ),
       child: Padding(
         padding: const EdgeInsets.all(12),
-        child: Row(
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
-            ClipRRect(
-              borderRadius: BorderRadius.circular(8),
-              child: Container(
-                width: 64,
-                height: 64,
-                color: colorScheme.surfaceContainerHighest,
-                child: _buildPreview(colorScheme),
-              ),
-            ),
-            const SizedBox(width: 12),
-            Expanded(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text(
-                    fileName,
-                    maxLines: 2,
-                    overflow: TextOverflow.ellipsis,
-                    style: textTheme.bodyMedium?.copyWith(
-                      fontWeight: FontWeight.w600,
-                    ),
+            Row(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                ClipRRect(
+                  borderRadius: BorderRadius.circular(8),
+                  child: Container(
+                    width: 48,
+                    height: 48,
+                    color: colorScheme.surfaceContainerHighest,
+                    child: _buildPreview(colorScheme),
                   ),
-                  const SizedBox(height: 4),
-                  Text(
-                    fileSizeLabel,
-                    style: textTheme.bodySmall?.copyWith(
-                      color: colorScheme.onSurfaceVariant,
+                ),
+                const SizedBox(width: 12),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        item.fileName,
+                        maxLines: 2,
+                        overflow: TextOverflow.ellipsis,
+                        style: textTheme.bodyMedium?.copyWith(
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                      const SizedBox(height: 4),
+                      Wrap(
+                        spacing: 8,
+                        runSpacing: 4,
+                        crossAxisAlignment: WrapCrossAlignment.center,
+                        children: [
+                          Text(
+                            fileSizeLabel,
+                            style: textTheme.bodySmall?.copyWith(
+                              color: colorScheme.onSurfaceVariant,
+                            ),
+                          ),
+                          _StatusBadge(status: item.status),
+                        ],
+                      ),
+                    ],
+                  ),
+                ),
+                IconButton(
+                  onPressed: enabled ? onRemove : null,
+                  icon: const Icon(Icons.close, size: 20),
+                  tooltip: 'Hapus dari daftar',
+                  visualDensity: VisualDensity.compact,
+                ),
+              ],
+            ),
+
+            if (item.targets.isNotEmpty) ...[
+              const SizedBox(height: 12),
+              DropdownButtonFormField<String>(
+                key: ValueKey('item-target-${item.id}-${item.selectedTarget}'),
+                initialValue: item.targets.contains(item.selectedTarget)
+                    ? item.selectedTarget
+                    : null,
+                isDense: true,
+                decoration: const InputDecoration(
+                  labelText: 'Format tujuan',
+                  border: OutlineInputBorder(),
+                  contentPadding: EdgeInsets.symmetric(
+                    horizontal: 12,
+                    vertical: 10,
+                  ),
+                ),
+                hint: const Text('Pilih format tujuan'),
+                items: item.targets
+                    .map(
+                      (format) => DropdownMenuItem<String>(
+                        value: format,
+                        child: Text(format.toUpperCase()),
+                      ),
+                    )
+                    .toList(),
+                onChanged: enabled ? onTargetChanged : null,
+              ),
+            ],
+
+            if (item.status == _ConversionStatus.done &&
+                item.convertedFileName != null) ...[
+              const SizedBox(height: 10),
+              Text(
+                'Hasil: ${item.convertedFileName} ($convertedSizeLabel)',
+                style: textTheme.bodySmall?.copyWith(
+                  color: colorScheme.primary,
+                  fontWeight: FontWeight.w500,
+                ),
+              ),
+            ],
+
+            if (item.savedFileName != null) ...[
+              const SizedBox(height: 4),
+              Row(
+                children: [
+                  Icon(
+                    Icons.check_circle_outline,
+                    size: 14,
+                    color: colorScheme.primary,
+                  ),
+                  const SizedBox(width: 6),
+                  Expanded(
+                    child: Text(
+                      'Tersimpan: ${item.savedFileName}',
+                      style: textTheme.bodySmall?.copyWith(
+                        color: colorScheme.onSurfaceVariant,
+                      ),
                     ),
                   ),
                 ],
               ),
-            ),
+            ],
+
+            if (item.errorMessage != null) ...[
+              const SizedBox(height: 8),
+              Text(
+                item.errorMessage!,
+                style: textTheme.bodySmall?.copyWith(
+                  color: colorScheme.error,
+                ),
+              ),
+            ],
+
+            if (item.saveError != null) ...[
+              const SizedBox(height: 4),
+              Text(
+                'Gagal menyimpan: ${item.saveError!}',
+                style: textTheme.bodySmall?.copyWith(
+                  color: colorScheme.error,
+                ),
+              ),
+            ],
           ],
         ),
+      ),
+    );
+  }
+}
+
+class _StatusBadge extends StatelessWidget {
+  const _StatusBadge({required this.status});
+
+  final _ConversionStatus status;
+
+  @override
+  Widget build(BuildContext context) {
+    final colorScheme = Theme.of(context).colorScheme;
+    final textTheme = Theme.of(context).textTheme;
+
+    final (label, bgColor, fgColor, icon) = switch (status) {
+      _ConversionStatus.waiting => (
+        'Menunggu',
+        colorScheme.surfaceContainerHighest,
+        colorScheme.onSurfaceVariant,
+        Icons.schedule_outlined,
+      ),
+      _ConversionStatus.processing => (
+        'Proses',
+        colorScheme.secondaryContainer,
+        colorScheme.onSecondaryContainer,
+        null,
+      ),
+      _ConversionStatus.done => (
+        'Selesai',
+        colorScheme.primaryContainer,
+        colorScheme.onPrimaryContainer,
+        Icons.check_circle_outline,
+      ),
+      _ConversionStatus.failed => (
+        'Gagal',
+        colorScheme.errorContainer,
+        colorScheme.onErrorContainer,
+        Icons.error_outline,
+      ),
+    };
+
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+      decoration: BoxDecoration(
+        color: bgColor,
+        borderRadius: BorderRadius.circular(999),
+      ),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          if (icon != null)
+            Icon(icon, size: 13, color: fgColor)
+          else
+            SizedBox(
+              width: 11,
+              height: 11,
+              child: CircularProgressIndicator(
+                strokeWidth: 1.8,
+                color: fgColor,
+              ),
+            ),
+          const SizedBox(width: 4),
+          Text(
+            label,
+            style: textTheme.labelSmall?.copyWith(
+              color: fgColor,
+              fontWeight: FontWeight.w600,
+            ),
+          ),
+        ],
       ),
     );
   }
