@@ -7,9 +7,14 @@ pub fn supported_targets(input_path: String) -> Vec<String> {
     }
 
     match extension(&input_path).as_deref() {
-        Some("csv") if crate::convert::data::is_readable_csv(&input_path) => vec!["json".into()],
+        Some("xlsx") if crate::convert::spreadsheet::is_readable_xlsx(&input_path) => {
+            vec!["csv".into(), "json".into()]
+        }
+        Some("csv") if crate::convert::data::is_readable_csv(&input_path) => {
+            vec!["json".into(), "xlsx".into()]
+        }
         Some("json") if crate::convert::data::is_convertible_json(&input_path) => {
-            vec!["csv".into()]
+            vec!["csv".into(), "xlsx".into()]
         }
         _ => crate::convert::image::supported_targets(&input_path),
     }
@@ -26,6 +31,12 @@ pub fn convert(input_path: String, output_path: String) -> Result<(), String> {
             input_kind,
             output_kind,
         );
+    }
+
+    if let Some(conversion) =
+        crate::convert::spreadsheet::conversion_kind(&input_path, &output_path)
+    {
+        return crate::convert::spreadsheet::convert(&input_path, &output_path, conversion);
     }
 
     match (

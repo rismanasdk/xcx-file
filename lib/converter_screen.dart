@@ -55,6 +55,7 @@ class _ConverterScreenState extends State<ConverterScreen> {
     'webp',
     'csv',
     'json',
+    'xlsx',
     'zip',
     'tar.gz',
     'gz',
@@ -64,7 +65,7 @@ class _ConverterScreenState extends State<ConverterScreen> {
   static const List<(String group, IconData icon, List<String> formats)>
   _supportedFormatGroups = [
     ('Gambar', Icons.image_outlined, ['PNG', 'JPG', 'WebP']),
-    ('Data', Icons.table_chart_outlined, ['CSV', 'JSON']),
+    ('Data', Icons.table_chart_outlined, ['CSV', 'JSON', 'XLSX']),
     ('Arsip', Icons.folder_zip_outlined, ['ZIP', 'TAR.GZ', 'TGZ']),
   ];
 
@@ -613,6 +614,8 @@ class _ConverterScreenState extends State<ConverterScreen> {
       'webp' => 'image/webp',
       'csv' => 'text/csv',
       'json' => 'application/json',
+      'xlsx' =>
+        'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
       'zip' => 'application/zip',
       'tar.gz' || 'tgz' => 'application/gzip',
       _ => 'application/octet-stream',
@@ -1221,6 +1224,11 @@ class _BatchItemCard extends StatelessWidget {
           colorScheme.tertiaryContainer,
           colorScheme.onTertiaryContainer,
         ),
+      _ when ext == '.xlsx' => (
+        Icons.grid_on_outlined,
+        colorScheme.secondaryContainer,
+        colorScheme.onSecondaryContainer,
+      ),
       _ when ext == '.csv' => (
         Icons.table_chart_outlined,
         colorScheme.secondaryContainer,
@@ -1254,6 +1262,7 @@ class _BatchItemCard extends StatelessWidget {
     final colorScheme = Theme.of(context).colorScheme;
     final textTheme = Theme.of(context).textTheme;
     final isUnreadable = item.targets.isEmpty;
+    final isXlsx = p.extension(item.fileName).toLowerCase() == '.xlsx';
 
     return Card(
       elevation: 0,
@@ -1317,6 +1326,27 @@ class _BatchItemCard extends StatelessWidget {
             ),
 
             if (item.targets.isNotEmpty) ...[
+              if (isXlsx) ...[
+                const SizedBox(height: 10),
+                Row(
+                  children: [
+                    Icon(
+                      Icons.info_outline,
+                      size: 15,
+                      color: colorScheme.onSurfaceVariant,
+                    ),
+                    const SizedBox(width: 6),
+                    Expanded(
+                      child: Text(
+                        'Hanya sheet pertama yang dikonversi.',
+                        style: textTheme.bodySmall?.copyWith(
+                          color: colorScheme.onSurfaceVariant,
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ],
               const SizedBox(height: 12),
               DropdownButtonFormField<String>(
                 key: ValueKey('item-target-${item.id}-${item.selectedTarget}'),
