@@ -38,6 +38,9 @@ dependencies:
   rust_lib_xcx:
     path: rust_builder
   flutter_rust_bridge: 2.13.0
+  file_picker: ^13.6.3
+  path_provider: ^2.1.7
+  path: ^1.9.1
 
 dev_dependencies:
   flutter_test:
