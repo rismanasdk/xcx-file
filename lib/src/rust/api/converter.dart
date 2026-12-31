@@ -7,15 +7,15 @@ import '../frb_generated.dart';
 
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 
-// These functions are ignored because they are not marked as `pub`: `load_supported_image`, `output_format`
+// These functions are ignored because they are not marked as `pub`: `extension`
 
-/// Returns the output formats available for a readable PNG, JPG, or WebP input.
+/// Returns supported output formats for a recognized image, CSV, or JSON input.
 Future<List<String>> supportedTargets({required String inputPath}) => RustLib
     .instance
     .api
     .crateApiConverterSupportedTargets(inputPath: inputPath);
 
-/// Converts a PNG, JPG, or WebP image to the format selected by `output_path`'s extension.
+/// Converts an image, CSV, or JSON file to a supported format selected by the output extension.
 Future<void> convert({required String inputPath, required String outputPath}) =>
     RustLib.instance.api.crateApiConverterConvert(
       inputPath: inputPath,

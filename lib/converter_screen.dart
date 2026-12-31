@@ -16,7 +16,14 @@ class ConverterScreen extends StatefulWidget {
 }
 
 class _ConverterScreenState extends State<ConverterScreen> {
-  static const List<String> _allowedExtensions = ['png', 'jpg', 'jpeg', 'webp'];
+  static const List<String> _allowedExtensions = [
+    'png',
+    'jpg',
+    'jpeg',
+    'webp',
+    'csv',
+    'json',
+  ];
 
   String? _inputPath;
   String? _inputFileName;
@@ -24,6 +31,7 @@ class _ConverterScreenState extends State<ConverterScreen> {
 
   List<String> _targets = const [];
   String? _selectedTarget;
+  int _pickGeneration = 0;
 
   String? _convertedOutputPath;
   String? _convertedFileName;
@@ -72,7 +80,7 @@ class _ConverterScreenState extends State<ConverterScreen> {
         setState(() {
           _loadingLabel = null;
           _errorMessage =
-              'Lokasi file tidak dapat diakses. Coba pilih file PNG, JPG, atau WebP lain.';
+              'Lokasi file tidak dapat diakses. Coba pilih file PNG, JPG, WebP, CSV, atau JSON lain.';
         });
         return;
       }
@@ -91,6 +99,7 @@ class _ConverterScreenState extends State<ConverterScreen> {
 
       if (targets.isEmpty) {
         setState(() {
+          _pickGeneration++;
           _inputPath = inputPath;
           _inputFileName = file.name;
           _inputFileSize = fileSize;
@@ -102,23 +111,18 @@ class _ConverterScreenState extends State<ConverterScreen> {
           _convertedFileSize = null;
           _loadingLabel = null;
           _errorMessage =
-              'File tidak dapat dibaca atau format tidak didukung. Pilih file PNG, JPG, atau WebP yang valid.';
+              'File tidak dapat dibaca atau format tidak didukung. Pilih file PNG, JPG, WebP, CSV, atau JSON yang valid.';
         });
         return;
       }
 
-      final currentExt = _normalizeExtension(file.name);
-      final defaultTarget = targets.firstWhere(
-        (target) => target.toLowerCase() != currentExt,
-        orElse: () => targets.first,
-      );
-
       setState(() {
+        _pickGeneration++;
         _inputPath = inputPath;
         _inputFileName = file.name;
         _inputFileSize = fileSize;
         _targets = targets;
-        _selectedTarget = defaultTarget;
+        _selectedTarget = null;
         _convertedOutputPath = null;
         _convertedFileName = null;
         _convertedFormat = null;
@@ -300,16 +304,13 @@ class _ConverterScreenState extends State<ConverterScreen> {
     }
   }
 
-  String _normalizeExtension(String fileName) {
-    final ext = p.extension(fileName).toLowerCase().replaceFirst('.', '');
-    return ext == 'jpeg' ? 'jpg' : ext;
-  }
-
   String _mimeTypeForFormat(String format) {
     return switch (format.toLowerCase()) {
       'png' => 'image/png',
       'jpg' || 'jpeg' => 'image/jpeg',
       'webp' => 'image/webp',
+      'csv' => 'text/csv',
+      'json' => 'application/json',
       _ => 'application/octet-stream',
     };
   }
@@ -348,7 +349,7 @@ class _ConverterScreenState extends State<ConverterScreen> {
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
               Text(
-                'Konversi gambar PNG, JPG, dan WebP secara lokal di perangkat Anda.',
+                'Konversi file PNG, JPG, WebP, CSV, dan JSON secara lokal di perangkat Anda.',
                 style: textTheme.bodyMedium?.copyWith(
                   color: colorScheme.onSurfaceVariant,
                 ),
@@ -358,7 +359,7 @@ class _ConverterScreenState extends State<ConverterScreen> {
               // Langkah 1: Pilih file
               OutlinedButton.icon(
                 onPressed: _isBusy ? null : _pickFile,
-                icon: const Icon(Icons.photo_library_outlined),
+                icon: const Icon(Icons.upload_file_outlined),
                 label: Text(_inputPath == null ? 'Pilih File' : 'Ganti File'),
                 style: OutlinedButton.styleFrom(
                   padding: const EdgeInsets.symmetric(vertical: 14),
@@ -378,7 +379,7 @@ class _ConverterScreenState extends State<ConverterScreen> {
 
               // Langkah 2: Format tujuan
               DropdownButtonFormField<String>(
-                key: ValueKey('${_inputPath ?? 'none'}:${_selectedTarget ?? ''}'),
+                key: ValueKey('target-dropdown-$_pickGeneration'),
                 initialValue: _targets.contains(_selectedTarget)
                     ? _selectedTarget
                     : null,
@@ -390,7 +391,9 @@ class _ConverterScreenState extends State<ConverterScreen> {
                 hint: Text(
                   _inputPath == null
                       ? 'Pilih file terlebih dahulu'
-                      : 'Tidak ada format tersedia',
+                      : _targets.isEmpty
+                      ? 'Tidak ada format tersedia'
+                      : 'Pilih format tujuan',
                 ),
                 items: _targets
                     .map(
@@ -401,18 +404,6 @@ class _ConverterScreenState extends State<ConverterScreen> {
                     )
                     .toList(),
                 onChanged: (_isBusy || _targets.isEmpty) ? null : _onTargetChanged,
-              ),
-
-              const SizedBox(height: 20),
-
-              // Langkah 3: Convert
-              FilledButton.icon(
-                onPressed: canConvert ? _convertFile : null,
-                icon: const Icon(Icons.sync_outlined),
-                label: const Text('Convert'),
-                style: FilledButton.styleFrom(
-                  padding: const EdgeInsets.symmetric(vertical: 14),
-                ),
               ),
 
               if (_loadingLabel != null) ...[
@@ -523,6 +514,31 @@ class _ConverterScreenState extends State<ConverterScreen> {
           ),
         ),
       ),
+      bottomNavigationBar: DecoratedBox(
+        decoration: BoxDecoration(
+          color: colorScheme.surface,
+          border: Border(
+            top: BorderSide(color: colorScheme.outlineVariant),
+          ),
+        ),
+        child: SafeArea(
+          top: false,
+          child: Padding(
+            padding: const EdgeInsets.fromLTRB(20, 12, 20, 16),
+            child: SizedBox(
+              width: double.infinity,
+              child: FilledButton.icon(
+                onPressed: canConvert ? _convertFile : null,
+                icon: const Icon(Icons.sync_outlined),
+                label: const Text('Convert'),
+                style: FilledButton.styleFrom(
+                  padding: const EdgeInsets.symmetric(vertical: 14),
+                ),
+              ),
+            ),
+          ),
+        ),
+      ),
     );
   }
 }
@@ -537,6 +553,32 @@ class _FilePreviewCard extends StatelessWidget {
   final String filePath;
   final String fileName;
   final String fileSizeLabel;
+
+  Widget _buildPreview(ColorScheme colorScheme) {
+    final ext = p.extension(fileName).toLowerCase();
+    if (ext == '.csv') {
+      return Icon(
+        Icons.table_chart_outlined,
+        size: 32,
+        color: colorScheme.primary,
+      );
+    }
+    if (ext == '.json') {
+      return Icon(
+        Icons.data_object_outlined,
+        size: 32,
+        color: colorScheme.primary,
+      );
+    }
+    return Image.file(
+      File(filePath),
+      fit: BoxFit.cover,
+      errorBuilder: (_, _, _) => Icon(
+        Icons.image_outlined,
+        color: colorScheme.onSurfaceVariant,
+      ),
+    );
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -560,14 +602,7 @@ class _FilePreviewCard extends StatelessWidget {
                 width: 64,
                 height: 64,
                 color: colorScheme.surfaceContainerHighest,
-                child: Image.file(
-                  File(filePath),
-                  fit: BoxFit.cover,
-                  errorBuilder: (_, _, _) => Icon(
-                    Icons.image_outlined,
-                    color: colorScheme.onSurfaceVariant,
-                  ),
-                ),
+                child: _buildPreview(colorScheme),
               ),
             ),
             const SizedBox(width: 12),

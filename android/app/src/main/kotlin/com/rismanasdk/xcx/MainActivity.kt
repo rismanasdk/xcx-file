@@ -1,4 +1,4 @@
-package com.example.xcx
+package com.rismanasdk.xcx
 
 import io.flutter.embedding.android.FlutterActivity
 
